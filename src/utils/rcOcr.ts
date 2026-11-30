@@ -56,6 +56,32 @@ function datesIn(text: string): { iso: string; index: number }[] {
   return out;
 }
 
+/** A label's value, from the rest of its line or the next non-empty line(s). */
+function valueNearLabel(text: string, label: RegExp, value: RegExp): RegExpExecArray | undefined {
+  const m = label.exec(text);
+  label.lastIndex = 0;
+  if (!m) return undefined;
+  const lines = linesOf(text);
+  const at = lines.findIndex(
+    (l, i) => m.index! >= l.index && (i === lines.length - 1 || m.index! < lines[i + 1]!.index),
+  );
+  if (at < 0) return undefined;
+  const check = (s: string) => {
+    const hit = value.exec(s);
+    value.lastIndex = 0;
+    return hit ?? undefined;
+  };
+  const hit = check(lines[at]!.text.slice(m.index! - lines[at]!.index + m[0].length));
+  if (hit) return hit;
+  for (let i = at + 1, seen = 0; i < lines.length && seen < 2; i++) {
+    if (!lines[i]!.text.trim()) continue;
+    seen += 1;
+    const next = check(lines[i]!.text);
+    if (next) return next;
+  }
+  return undefined;
+}
+
 const num = (s: string | undefined) => {
   if (!s) return undefined;
   const n = Number(s.replace(/,/g, ''));
@@ -247,19 +273,55 @@ export function parseRegistrationCertificate(rawText: string): ParsedRc {
   if (regs.length) out.registrationNumber = regs[0];
 
   // ---- dates --------------------------------------------------------------
-  const cardIssue = text.match(/Card\s*Issue\s*Dat\S*\s*\(?\s*(\d{2})[-/.](\d{2})[-/.](\d{4})/i)
-    ?? text.match(/\(\s*(\d{2})[-/.](\d{2})[-/.](\d{4})\s*\)/);
-  if (cardIssue) out.cardIssueDate = iso(cardIssue[1]!, cardIssue[2]!, cardIssue[3]!);
-  const dates = datesIn(text).filter((d) => d.iso !== out.cardIssueDate);
-  const regnLabel = text.search(/Date\s*of\s*Regn|Regn\.?\s*Va/i);
-  const afterLabel = regnLabel >= 0 ? dates.filter((d) => d.index > regnLabel) : dates;
-  const pair = afterLabel.length >= 2 ? afterLabel : dates;
-  if (pair.length >= 2) {
-    const [a, b] = [pair[0]!.iso, pair[1]!.iso].sort();
-    out.registrationDate = a;
-    out.registrationValidUpto = b;
-  } else if (pair.length === 1) {
-    out.registrationDate = pair[0]!.iso;
+  // Card issue date is often printed in parentheses and is frequently the SAME
+  // date as the registration date. Exclude that occurrence by position, never by
+  // value, or the registration date disappears and the expiry date is mistaken
+  // for it.
+  let cardIssue: { value?: string; index: number } | undefined;
+  const CARD_ISSUE_LABEL = /Card\s*Issue\s*Dat\S*\s*\(?\s*(\d{2})\s?[-/.]\s?(\d{2})\s?[-/.]\s?(\d{4})/gi;
+  for (const m of text.matchAll(CARD_ISSUE_LABEL)) {
+    cardIssue = { value: iso(m[1]!, m[2]!, m[3]!), index: (m.index ?? 0) + m[0].lastIndexOf(m[1]!) };
+    break;
+  }
+  if (!cardIssue) {
+    for (const m of text.matchAll(/\(\s*(\d{2})\s?[-/.]\s?(\d{2})\s?[-/.]\s?(\d{4})\s*\)/g)) {
+      cardIssue = { value: iso(m[1]!, m[2]!, m[3]!), index: (m.index ?? 0) + m[0].indexOf(m[1]!) };
+      break;
+    }
+  }
+  out.cardIssueDate = cardIssue?.value;
+
+  const dates = datesIn(text).filter((d) => !(cardIssue && Math.abs(d.index - cardIssue.index) < 4));
+  const FULL_DATE_VALUE = /(\d{2})\s?[-/.]\s?(\d{2})\s?[-/.]\s?(\d{4})/;
+
+  // Read each date from its own printed label first. Only fall back to the
+  // earlier/later date on the card when a label was lost by the OCR.
+  const regn = valueNearLabel(
+    text,
+    /(?:Date\s*of\s*Regn(?:istration)?|Regn(?:istration)?\s*Date)\s*:?/i,
+    FULL_DATE_VALUE,
+  );
+  if (regn) out.registrationDate = iso(regn[1]!, regn[2]!, regn[3]!);
+
+  const valid = valueNearLabel(
+    text,
+    /(?:Regn\.?\s*Va\S*(?:\s*(?:up\s*)?(?:to|till|upto))?|(?:Regn\.?\s*)?Valid\s*(?:up\s*)?(?:to|till|upto)|Validity\s*(?:up\s*to|till|upto)?)\s*:?/i,
+    FULL_DATE_VALUE,
+  );
+  if (valid) out.registrationValidUpto = iso(valid[1]!, valid[2]!, valid[3]!);
+
+  if (!out.registrationDate || !out.registrationValidUpto) {
+    const regnLabel = text.search(/Date\s*of\s*Regn|Regn\.?\s*Va/i);
+    const afterLabel = regnLabel >= 0 ? dates.filter((d) => d.index > regnLabel) : dates;
+    const pair = (afterLabel.length >= 2 ? afterLabel : dates).map((d) => d.iso).sort();
+    // A single date already claimed by the validity label is not a registration date.
+    if (pair.length > 1 || !out.registrationValidUpto) out.registrationDate ??= pair[0];
+    out.registrationValidUpto ??= pair.length > 1 ? pair[pair.length - 1] : undefined;
+  }
+  // A validity date before the registration date means the two labels were
+  // misread; registration always precedes its expiry on an Indian RC.
+  if (out.registrationDate && out.registrationValidUpto && out.registrationValidUpto < out.registrationDate) {
+    [out.registrationDate, out.registrationValidUpto] = [out.registrationValidUpto, out.registrationDate];
   }
 
   // ---- identity -----------------------------------------------------------
@@ -381,7 +443,25 @@ export function parseRegistrationCertificate(rawText: string): ParsedRc {
     if (power[3] && Number(power[3]) >= 1000) out.wheelBaseMm = num(power[3]);
   }
 
-  const mfg = text.match(/(?<![\d-])(0[1-9]|1[0-2])\s?[-/]\s?((?:19|20)\d{2})(?![\d-])/);
+  // Manufacturing is a MONTH-YEAR, never a full date. Read it from its own
+  // label; if the label is lost, ignore any MM-YYYY that is part of a full
+  // date (registration, expiry or card issue) - OCR spacing makes those look
+  // like a month-year ("11 /05/2033" -> "05/2033").
+  const MONTH_YEAR_VALUE = /(0[1-9]|1[0-2])\s?[-/.]\s?((?:19|20)\d{2})/;
+  let mfg = valueNearLabel(text, /Month\s*-?\s*Year\s*of\s*(?:Manufact\S*|Mfg\.?)\s*:?/i, MONTH_YEAR_VALUE);
+  if (!mfg) {
+    const fullDateSpans = [...text.matchAll(DATE_RE)].map((m) => ({
+      start: m.index ?? 0,
+      end: (m.index ?? 0) + m[0].length,
+    }));
+    for (const m of text.matchAll(new RegExp(MONTH_YEAR_VALUE.source, 'g'))) {
+      const start = m.index ?? 0;
+      const end = start + m[0].length;
+      if (fullDateSpans.some((s) => start < s.end && end > s.start)) continue;
+      mfg = m;
+      break;
+    }
+  }
   if (mfg) out.manufactureMonthYear = `${mfg[1]}-${mfg[2]}`;
 
   const financier = valueAfter(text, /Financier\s*:?/i, (v) => /[A-Z]{3,}\s+[A-Z]{3,}/.test(v));
